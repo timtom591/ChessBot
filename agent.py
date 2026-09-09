@@ -1,5 +1,22 @@
+"""
+Search:    negamax alpha-beta, iterative deepening, quiescence search
+Eval:      material + piece-square tables (king table tapered by game phase)
+Ordering:  previous-best move, MVV-LVA captures, promotions, killer moves
+
+Public API:
+    get_move(fen: str, time_left_ms: int) -> str      # UCI, e.g. "e2e4"
+
+No transposition table, no null-move pruning. Single file, stdlib + python-chess
+"""
+
+import sys
 import time
 import chess
+
+# One compact line per move on stderr. The rules point fd 1 at stderr before
+# importing the agent and keep the output in the per-team log, so this is safe.
+# Set False to silence it.
+DEBUG_LOG = True
 
 # ===========================================================================
 # 1. Constants
@@ -158,6 +175,20 @@ _killers = [[None, None] for _ in range(MAX_PLY + QS_MAX_DEPTH + 8)]
 # that are not killers.
 _history = [[0] * 64 for _ in range(64)]
 _root_best = None
+
+# Positions seen in the actual game, as counts keyed by _position_key. Holds
+# both the positions handed to get_move and the ones our own chosen move
+# produces, which together are every position from our first move onward.
+_seen = {}
+_last_fullmove = -1
+
+
+def _position_key(board):
+    """Cheap repetition key. Black's occupancy is implied by the piece
+    bitboards and White's, so it is left out."""
+    return (board.pawns, board.knights, board.bishops, board.rooks,
+            board.queens, board.kings, board.occupied_co[chess.WHITE],
+            board.castling_rights, board.ep_square, board.turn)
 _depth_reached = 0
 
 
@@ -381,8 +412,16 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0):
     if ply > 0:
         if board.halfmove_clock >= 100:
             return 0
-        if board.halfmove_clock >= 4 and board.is_repetition(2):
-            return 0
+        if board.halfmove_clock >= 4:
+            # Repetition inside the search tree.
+            if board.is_repetition(2):
+                return 0
+            # Repetition of a position already played in the real game. The
+            # referee claims these, so reaching one is a draw whether we like
+            # it or not. Guarded by the halfmove clock because a position from
+            # before the last capture or pawn move is unreachable anyway.
+            if _seen and _position_key(board) in _seen:
+                return 0
         if chess.popcount(board.occupied) <= 4 and board.is_insufficient_material():
             return 0
 
@@ -500,24 +539,23 @@ def _search_root(board, depth, root_moves):
 # 7. Time management and entry point
 # ===========================================================================
 
-def get_move(fen: str, time_left_ms: int) -> str:
-    """Pick a move for the position in `fen`. Always returns a legal UCI move."""
+def _choose_move(board, time_left_ms):
+    """Search `board` and return the chosen Move."""
     global _deadline, _nodes, _root_best, _depth_reached
 
     start = time.perf_counter()
-    board = chess.Board(fen)
 
     legal = list(board.legal_moves)
     if not legal:
-        return "0000"
+        return None
     if len(legal) == 1:
-        return legal[0].uci()          # forced, do not burn clock on it
+        return legal[0]                # forced, do not burn clock on it
 
     # Emergency: too little clock left to search at all. The node-count time
     # check only fires every 1024 nodes (~20ms), so below this we do not even
     # start -- returning the best statically ordered move instead.
     if time_left_ms < 150:
-        return _order_moves(board, legal, 0)[0].uci()
+        return _order_moves(board, legal, 0)[0]
 
     # Target spend for this move, and a hard ceiling we will not cross.
     # The 1/30 fraction decays geometrically, so we can never run the clock
@@ -530,11 +568,14 @@ def get_move(fen: str, time_left_ms: int) -> str:
     _deadline = start + hard_ms / 1000.0
     _nodes = 0
     _depth_reached = 0
+    # Killers are indexed by ply and the tree shifts two plies between our
+    # moves, so they are cleared. History is not ply-indexed, so it carries
+    # over, aged down to let the new position's cutoffs dominate.
     for slot in _killers:
         slot[0] = slot[1] = None
     for row in _history:
         for i in range(64):
-            row[i] = 0
+            row[i] >>= 3
 
     # Fallback answer before any search has run.
     root_moves = _order_moves(board, legal, 0)
@@ -560,4 +601,58 @@ def get_move(fen: str, time_left_ms: int) -> str:
         if elapsed_ms > budget_ms * 0.45:
             break
 
-    return _root_best.uci()
+    if DEBUG_LOG:
+        print("d=%d n=%d ms=%d" % (_depth_reached, _nodes,
+                                   (time.perf_counter() - start) * 1000),
+              file=sys.stderr)
+    return _root_best
+
+
+def get_move(fen: str, time_left_ms: int) -> str:
+    """Pick a move for the position in `fen`. Always returns a legal UCI move.
+
+    A thrown exception is scored as a loss, so nothing is allowed to escape.
+    """
+    global _seen, _last_fullmove
+
+    try:
+        board = chess.Board(fen)
+    except Exception:
+        return "0000"
+
+    # Record the position we were handed. If the move number went backwards
+    # this is a different game in the same process, so the old history is void.
+    try:
+        if board.fullmove_number < _last_fullmove:
+            _seen.clear()
+        _last_fullmove = board.fullmove_number
+        key = _position_key(board)
+        _seen[key] = _seen.get(key, 0) + 1
+    except Exception:
+        pass
+
+    try:
+        move = _choose_move(board, time_left_ms)
+    except Exception:
+        # Fall back to whatever the search had already proved, then to any
+        # legal move. Losing a little strength beats forfeiting the game.
+        move = _root_best if _root_best in board.legal_moves else None
+        if move is None:
+            for m in board.legal_moves:
+                move = m
+                break
+
+    if move is None:
+        return "0000"
+
+    # Record the position our move produces, so the opponent's reply is not
+    # the first time we learn about it.
+    try:
+        board.push(move)
+        key = _position_key(board)
+        _seen[key] = _seen.get(key, 0) + 1
+        board.pop()
+    except Exception:
+        pass
+
+    return move.uci()

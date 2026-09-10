@@ -1,14 +1,15 @@
 """
 agent.py -- AI Chessathon entry.
 
-Search:    negamax alpha-beta, iterative deepening, quiescence search
+Search:    negamax alpha-beta, iterative deepening, quiescence search,
+           transposition table, null-move pruning, late move reductions
 Eval:      material + piece-square tables (king table tapered by game phase)
-Ordering:  previous-best move, MVV-LVA captures, promotions, killer moves
+Ordering:  hash move, MVV-LVA captures, promotions, killers, history
 
 Public API:
     get_move(fen: str, time_left_ms: int) -> str      # UCI, e.g. "e2e4"
 
-No transposition table, no null-move pruning. Single file, stdlib + python-chess.
+Single file, stdlib + python-chess.
 """
 
 import sys
@@ -31,6 +32,18 @@ MAX_PLY = 96                    # absolute recursion guard
 QS_MAX_DEPTH = 8                # cap on quiescence recursion depth
 MAX_EXTENSIONS = 4              # cap on check extensions along one line
 HISTORY_CAP = 700_000           # keep history scores below the killer band
+
+# Transposition table. Fixed-size bucket array so memory is bounded regardless
+# of how long the game runs; the process serves one game and the table is kept
+# across moves, so work done on move 20 still helps on move 21.
+TT_BITS = 19
+TT_SIZE = 1 << TT_BITS
+TT_MASK = TT_SIZE - 1
+TT_EXACT, TT_LOWER, TT_UPPER = 0, 1, 2
+
+NMP_MIN_DEPTH = 3               # shallowest depth that tries a null move
+LMR_MIN_DEPTH = 3               # shallowest depth that reduces late moves
+LMR_MIN_MOVE = 4                # how many moves to search at full depth first
 
 # Standard piece values, indexed by chess.PAWN(1) .. chess.KING(6).
 # The king is 0 because both sides always have exactly one.
@@ -183,6 +196,9 @@ _root_best = None
 # produces, which together are every position from our first move onward.
 _seen = {}
 _last_fullmove = -1
+
+# Each slot holds (key, depth, flag, score, move) or None.
+_tt = [None] * TT_SIZE
 
 
 def _position_key(board):
@@ -403,7 +419,7 @@ def _quiescence(board, alpha, beta, ply, qdepth):
 # 6. Main search: negamax with alpha-beta
 # ===========================================================================
 
-def _negamax(board, depth, alpha, beta, ply, extensions=0):
+def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
     global _nodes
 
     _nodes += 1
@@ -411,7 +427,9 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0):
         raise _Timeout
 
     # Draw detection. Only below the root -- at the root we must return a move.
-    if ply > 0:
+    # Skipped straight after a null move, where the position is not one that
+    # can actually occur.
+    if ply > 0 and not after_null:
         if board.halfmove_clock >= 100:
             return 0
         if board.halfmove_clock >= 4:
@@ -442,34 +460,108 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0):
     if depth <= 0:
         return _quiescence(board, alpha, beta, ply, QS_MAX_DEPTH)
 
+    # ---- transposition table probe -------------------------------------
+    # The stored move is worth having even when the stored score is too
+    # shallow to use, because trying it first is what makes the rest of the
+    # search cheap.
+    key = _position_key(board)
+    idx = hash(key) & TT_MASK
+    entry = _tt[idx]
+    tt_move = None
+    if entry is not None and entry[0] == key:
+        tt_move = entry[4]
+        if entry[1] >= depth:
+            ts = entry[3]
+            # Mate scores are stored relative to the node they were found at,
+            # so they have to be re-based onto the current ply.
+            if ts > MATE_THRESHOLD:
+                ts -= ply
+            elif ts < -MATE_THRESHOLD:
+                ts += ply
+            tf = entry[2]
+            if tf == TT_EXACT:
+                return ts
+            if tf == TT_LOWER:
+                if ts >= beta:
+                    return ts
+            elif ts <= alpha:
+                return ts
+
+    # ---- null move pruning ----------------------------------------------
+    # Give the opponent a free move. If the position is still good enough to
+    # beat beta after that, it is good enough to stop searching. Disabled when
+    # in check (a null would be illegal) and when the side to move has only
+    # pawns, which is where zugzwang makes the assumption false.
+    if (not after_null and not in_check and depth >= NMP_MIN_DEPTH
+            and beta < MATE_THRESHOLD
+            and (board.occupied_co[board.turn] & ~(board.pawns | board.kings))):
+        r = 3 if depth >= 6 else 2
+        board.push(chess.Move.null())
+        try:
+            ns = -_negamax(board, depth - 1 - r, -beta, -beta + 1,
+                           ply + 1, extensions, True)
+        finally:
+            board.pop()
+        if ns >= beta:
+            # Never return a mate score that only the null search believes in.
+            return beta if ns > MATE_THRESHOLD else ns
+
     moves = list(board.legal_moves)
     if not moves:
         # Mate scores are offset by ply so the engine prefers the fastest mate
         # and the most drawn-out defence.
         return -MATE + ply if in_check else 0
 
+    alpha_orig = alpha
     best = -INF
-    first = True
-    for m in _order_moves(board, moves, ply):
+    best_move = None
+    searched = 0
+    theirs = board.occupied_co[not board.turn]
+    bb_sq = chess.BB_SQUARES
+    k1, k2 = _killers[ply] if ply < len(_killers) else (None, None)
+
+    for m in _order_moves(board, moves, ply, tt_move):
+        # Late move reductions: once the well-ordered moves have been tried,
+        # the rest are unlikely to be best, so search them shallower and only
+        # pay full depth if one surprises us. Captures, promotions, killers and
+        # replies to check keep full depth.
+        red = 0
+        if (searched >= LMR_MIN_MOVE and depth >= LMR_MIN_DEPTH and not in_check
+                and not (bb_sq[m.to_square] & theirs) and not m.promotion
+                and m != k1 and m != k2):
+            red = 2 if (searched >= 6 and depth >= 5) else 1
+
         board.push(m)
         try:
-            if first:
+            # A move that gives check is forcing, and reducing it is how LMR
+            # goes tactically blind. Only knowable after the move is made.
+            if red and board.is_check():
+                red = 0
+
+            if searched == 0:
                 # Principal variation: search the first move with the full
                 # window, since ordering says it is most likely best.
                 s = -_negamax(board, depth - 1, -beta, -alpha, ply + 1, extensions)
             else:
                 # Everything after it only has to be proved worse, which a
-                # null window does far more cheaply. Re-search at full width
-                # only if it unexpectedly beats alpha.
-                s = -_negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1, extensions)
+                # null window does far more cheaply.
+                s = -_negamax(board, depth - 1 - red, -alpha - 1, -alpha,
+                              ply + 1, extensions)
+                # A reduced move that beat alpha has not really been tested,
+                # so redo it at full depth before trusting it.
+                if red and s > alpha:
+                    s = -_negamax(board, depth - 1, -alpha - 1, -alpha,
+                                  ply + 1, extensions)
+                # Re-search at full width only if it beats alpha for real.
                 if alpha < s < beta:
                     s = -_negamax(board, depth - 1, -beta, -alpha, ply + 1, extensions)
         finally:
             board.pop()
-        first = False
+        searched += 1
 
         if s > best:
             best = s
+            best_move = m
             if s > alpha:
                 alpha = s
                 if alpha >= beta:
@@ -487,6 +579,20 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0):
                         # by depth because deep cutoffs are stronger evidence.
                         _history[m.from_square][m.to_square] += depth * depth
                     break
+
+    # ---- transposition table store --------------------------------------
+    if best <= alpha_orig:
+        flag = TT_UPPER          # never beat alpha: the score is a ceiling
+    elif best >= beta:
+        flag = TT_LOWER          # cut off: the score is a floor
+    else:
+        flag = TT_EXACT
+    ss = best
+    if ss > MATE_THRESHOLD:
+        ss += ply
+    elif ss < -MATE_THRESHOLD:
+        ss -= ply
+    _tt[idx] = (key, depth, flag, ss, best_move)
 
     return best
 
@@ -557,6 +663,7 @@ def _choose_move(board, time_left_ms):
     # check only fires every 1024 nodes (~20ms), so below this we do not even
     # start -- returning the best statically ordered move instead.
     if time_left_ms < 150:
+        _depth_reached = 0
         return _order_moves(board, legal, 0)[0]
 
     # Target spend for this move, and a hard ceiling we will not cross.

@@ -1,4 +1,6 @@
 """
+agent.py -- AI Chessathon entry.
+
 Search:    negamax alpha-beta, iterative deepening, quiescence search
 Eval:      material + piece-square tables (king table tapered by game phase)
 Ordering:  previous-best move, MVV-LVA captures, promotions, killer moves
@@ -6,7 +8,7 @@ Ordering:  previous-best move, MVV-LVA captures, promotions, killer moves
 Public API:
     get_move(fen: str, time_left_ms: int) -> str      # UCI, e.g. "e2e4"
 
-No transposition table, no null-move pruning. Single file, stdlib + python-chess
+No transposition table, no null-move pruning. Single file, stdlib + python-chess.
 """
 
 import sys
@@ -307,6 +309,8 @@ def _order_moves(board, moves, ply, pv_move=None):
 
 
 def _tactical_moves(board):
+    """Captures (including en passant and capture-promotions) plus quiet
+    promotions. This is the move set quiescence search looks at."""
     moves = list(board.generate_legal_captures())
 
     pawns = board.pawns & board.occupied_co[board.turn]

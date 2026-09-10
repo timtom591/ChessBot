@@ -307,8 +307,6 @@ def _order_moves(board, moves, ply, pv_move=None):
 
 
 def _tactical_moves(board):
-    """Captures (including en passant and capture-promotions) plus quiet
-    promotions. This is the move set quiescence search looks at."""
     moves = list(board.generate_legal_captures())
 
     pawns = board.pawns & board.occupied_co[board.turn]

@@ -233,11 +233,6 @@ _last_fullmove = -1
 _tt = [None] * TT_SIZE
 _SEE_GAIN = [0] * 32          # scratch for _see, reused to avoid allocation
 
-# Countermove heuristic: indexed by the previous move's from/to squares, holds
-# the quiet move that refuted it. A move that answered Nf3 well once tends to
-# answer it well again wherever Nf3 shows up in the tree.
-_countermove = [[None] * 64 for _ in range(64)]
-
 
 def _position_key(board):
     """Cheap repetition key. Black's occupancy is implied by the piece
@@ -424,7 +419,7 @@ def evaluate(board):
 #   5. everything else
 # ===========================================================================
 
-def _order_moves(board, moves, ply, pv_move=None, counter=None):
+def _order_moves(board, moves, ply, pv_move=None):
     """Return `moves` sorted best-first."""
     if len(moves) < 2:
         return list(moves)
@@ -461,8 +456,6 @@ def _order_moves(board, moves, ply, pv_move=None, counter=None):
             s = 800_000
         elif m == k2:
             s = 790_000
-        elif m == counter:
-            s = 780_000
         else:
             s = _history[m.from_square][to_sq]
             if s > HISTORY_CAP:
@@ -640,8 +633,7 @@ def _quiescence(board, alpha, beta, ply, qdepth):
 # 6. Main search: negamax with alpha-beta
 # ===========================================================================
 
-def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False,
-             prev_move=None):
+def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
     global _nodes
 
     _nodes += 1
@@ -741,10 +733,8 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False,
     theirs = board.occupied_co[not board.turn]
     bb_sq = chess.BB_SQUARES
     k1, k2 = _killers[ply] if ply < len(_killers) else (None, None)
-    counter = (_countermove[prev_move.from_square][prev_move.to_square]
-               if prev_move is not None else None)
 
-    for m in _order_moves(board, moves, ply, tt_move, counter):
+    for m in _order_moves(board, moves, ply, tt_move):
         # Late move reductions: once the well-ordered moves have been tried,
         # the rest are unlikely to be best, so search them shallower and only
         # pay full depth if one surprises us. Captures, promotions, killers and
@@ -765,22 +755,21 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False,
             if searched == 0:
                 # Principal variation: search the first move with the full
                 # window, since ordering says it is most likely best.
-                s = -_negamax(board, depth - 1, -beta, -alpha, ply + 1,
-                              extensions, False, m)
+                s = -_negamax(board, depth - 1, -beta, -alpha, ply + 1, extensions)
             else:
                 # Everything after it only has to be proved worse, which a
                 # null window does far more cheaply.
                 s = -_negamax(board, depth - 1 - red, -alpha - 1, -alpha,
-                              ply + 1, extensions, False, m)
+                              ply + 1, extensions)
                 # A reduced move that beat alpha has not really been tested,
                 # so redo it at full depth before trusting it.
                 if red and s > alpha:
                     s = -_negamax(board, depth - 1, -alpha - 1, -alpha,
-                                  ply + 1, extensions, False, m)
+                                  ply + 1, extensions)
                 # Re-search at full width only if it beats alpha for real.
                 if alpha < s < beta:
                     s = -_negamax(board, depth - 1, -beta, -alpha, ply + 1,
-                                  extensions, False, m)
+                                  extensions)
         finally:
             board.pop()
         searched += 1
@@ -804,8 +793,6 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False,
                         # History: quiet cutoffs anywhere in the tree, weighted
                         # by depth because deep cutoffs are stronger evidence.
                         _history[m.from_square][m.to_square] += depth * depth
-                        if prev_move is not None:
-                            _countermove[prev_move.from_square][prev_move.to_square] = m
                     break
 
     # ---- transposition table store --------------------------------------
@@ -845,11 +832,11 @@ def _search_root(board, depth, root_moves):
         board.push(m)
         try:
             if first:
-                s = -_negamax(board, depth - 1, -INF, -alpha, 1, 0, False, m)
+                s = -_negamax(board, depth - 1, -INF, -alpha, 1, 0)
             else:
-                s = -_negamax(board, depth - 1, -alpha - 1, -alpha, 1, 0, False, m)
+                s = -_negamax(board, depth - 1, -alpha - 1, -alpha, 1, 0)
                 if s > alpha:
-                    s = -_negamax(board, depth - 1, -INF, -alpha, 1, 0, False, m)
+                    s = -_negamax(board, depth - 1, -INF, -alpha, 1, 0)
         finally:
             board.pop()
         first = False

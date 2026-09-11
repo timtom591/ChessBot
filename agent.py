@@ -12,6 +12,7 @@ Public API:
 Single file, stdlib + python-chess.
 """
 
+import math
 import sys
 import time
 import chess
@@ -56,6 +57,41 @@ ROOK_OPEN_MG, ROOK_OPEN_EG = 25, 12
 ROOK_SEMI_MG, ROOK_SEMI_EG = 12, 6
 MOBILITY_N = 3                  # centipawns per reachable square
 MOBILITY_B = 3
+
+# Reverse futility / static null move: if the static score is far enough above
+# beta that even giving up material would not drop below it, stop.
+RFP_MAX_DEPTH = 6
+RFP_MARGIN = 110
+
+# Futility at frontier nodes: quiet moves cannot rescue a position this far
+# below alpha at depth 1 or 2.
+FUTILITY_MARGIN = (0, 200, 350)
+
+# Late move pruning: how many quiet moves to try before giving up at low depth.
+LMP_MAX_DEPTH = 4
+LMP_COUNT = (0, 6, 10, 16, 24)
+
+IIR_MIN_DEPTH = 4               # reduce a node with no hash move by one ply
+
+TEMPO = 10                      # small bonus for having the move
+ROOK_7TH_MG, ROOK_7TH_EG = 25, 16
+OUTPOST_N_MG, OUTPOST_N_EG = 26, 14
+PROTECTED_PASSER = 18           # passer defended by one of its own pawns
+PASSER_KING_DIST = 5            # per square of king proximity, endgame only
+KING_SHIELD_MISSING = -12       # per missing pawn directly in front of the king
+KING_FILE_HALF_OPEN = -20       # no friendly pawn on a file beside the king
+KING_FILE_OPEN = -32            # no pawn of either colour on it
+
+# Pawn structure is expensive and depends only on the two pawn bitboards, so
+# it is cached. Positions repeat their pawn skeleton for many plies at a time.
+PAWN_TT_BITS = 16
+PAWN_TT_MASK = (1 << PAWN_TT_BITS) - 1
+
+# Logarithmic late-move reduction table, indexed [depth][move number].
+_LMR = [[0] * 64 for _ in range(64)]
+for _d in range(1, 64):
+    for _mn in range(1, 64):
+        _LMR[_d][_mn] = int(0.75 + math.log(_d) * math.log(_mn) / 2.25)
 
 # Standard piece values, indexed by chess.PAWN(1) .. chess.KING(6).
 # The king is 0 because both sides always have exactly one.
@@ -201,6 +237,54 @@ for _sq in range(64):
     _FRONT_SPAN_W[_sq] = _files & _aw
     _FRONT_SPAN_B[_sq] = _files & _ab
 
+# Adjacent files ahead of a square: where an enemy pawn could come from to
+# challenge a piece standing there. Used for outposts.
+_ATTACK_SPAN_W = [0] * 64
+_ATTACK_SPAN_B = [0] * 64
+# Squares a friendly pawn would have to stand on to defend this square.
+_PAWN_GUARD_W = [0] * 64
+_PAWN_GUARD_B = [0] * 64
+# The three files around the king, on the two ranks in front of it.
+_KING_SHIELD_W = [0] * 64
+_KING_SHIELD_B = [0] * 64
+for _sq in range(64):
+    _f = _sq & 7
+    _r = _sq >> 3
+    _adj = _ADJ_FILE_BB[_f]
+    _aw = 0
+    for _rr in range(_r + 1, 8):
+        _aw |= chess.BB_RANKS[_rr]
+    _ab = 0
+    for _rr in range(0, _r):
+        _ab |= chess.BB_RANKS[_rr]
+    _ATTACK_SPAN_W[_sq] = _adj & _aw
+    _ATTACK_SPAN_B[_sq] = _adj & _ab
+    _g = 0
+    if _r > 0:
+        if _f > 0:
+            _g |= chess.BB_SQUARES[_sq - 9]
+        if _f < 7:
+            _g |= chess.BB_SQUARES[_sq - 7]
+    _PAWN_GUARD_W[_sq] = _g
+    _g = 0
+    if _r < 7:
+        if _f > 0:
+            _g |= chess.BB_SQUARES[_sq + 7]
+        if _f < 7:
+            _g |= chess.BB_SQUARES[_sq + 9]
+    _PAWN_GUARD_B[_sq] = _g
+    _band = _FILE_BB[_f] | _adj
+    _sh = 0
+    for _rr in (_r + 1, _r + 2):
+        if _rr < 8:
+            _sh |= chess.BB_RANKS[_rr]
+    _KING_SHIELD_W[_sq] = _band & _sh
+    _sh = 0
+    for _rr in (_r - 1, _r - 2):
+        if _rr >= 0:
+            _sh |= chess.BB_RANKS[_rr]
+    _KING_SHIELD_B[_sq] = _band & _sh
+
 _KING_MG_W, _KING_MG_B = _build_tables(_PST_KING_MG, 0)
 _KING_EG_W, _KING_EG_B = _build_tables(_PST_KING_EG, 0)
 
@@ -231,6 +315,8 @@ _last_fullmove = -1
 
 # Each slot holds (key, depth, flag, score, move) or None.
 _tt = [None] * TT_SIZE
+_eval_stack = [-INF] * (MAX_PLY + 8)
+_pawn_tt = [None] * (1 << PAWN_TT_BITS)
 _SEE_GAIN = [0] * 32          # scratch for _see, reused to avoid allocation
 
 
@@ -241,6 +327,88 @@ def _position_key(board):
             board.queens, board.kings, board.occupied_co[chess.WHITE],
             board.castling_rights, board.ep_square, board.turn)
 _depth_reached = 0
+
+
+def _pawn_structure(wp, bp):
+    """Pawn-only evaluation: table values, passed, doubled and isolated pawns.
+
+    Returns (pst, mg, eg, white_passers, black_passers). Keyed on the two pawn
+    bitboards alone, so the result is reusable for every position sharing the
+    same pawn skeleton, which in practice is most of a search tree.
+    """
+    idx = hash((wp, bp)) & PAWN_TT_MASK
+    e = _pawn_tt[idx]
+    if e is not None and e[0] == wp and e[1] == bp:
+        return e[2], e[3], e[4], e[5], e[6]
+
+    pst = 0
+    mg = 0
+    eg = 0
+    w_pass = 0
+    b_pass = 0
+
+    wt = _W_TAB[chess.PAWN]
+    w = wp
+    while w:
+        lsb = w & -w
+        sq = lsb.bit_length() - 1
+        w ^= lsb
+        pst += wt[sq]
+        f = sq & 7
+        if not (bp & _FRONT_SPAN_W[sq]):
+            r = sq >> 3
+            mg += PASSED_MG[r]
+            eg += PASSED_EG[r]
+            w_pass |= lsb
+            if wp & _PAWN_GUARD_W[sq]:
+                mg += PROTECTED_PASSER
+                eg += PROTECTED_PASSER
+        if not (wp & _ADJ_FILE_BB[f]):
+            mg += ISOLATED_MG
+            eg += ISOLATED_EG
+        if wp & _FILE_BB[f] & ~lsb:
+            mg += DOUBLED_MG
+            eg += DOUBLED_EG
+
+    bt = _B_TAB[chess.PAWN]
+    b = bp
+    while b:
+        lsb = b & -b
+        sq = lsb.bit_length() - 1
+        b ^= lsb
+        pst -= bt[sq]
+        f = sq & 7
+        if not (wp & _FRONT_SPAN_B[sq]):
+            r = 7 - (sq >> 3)
+            mg -= PASSED_MG[r]
+            eg -= PASSED_EG[r]
+            b_pass |= lsb
+            if bp & _PAWN_GUARD_B[sq]:
+                mg -= PROTECTED_PASSER
+                eg -= PROTECTED_PASSER
+        if not (bp & _ADJ_FILE_BB[f]):
+            mg -= ISOLATED_MG
+            eg -= ISOLATED_EG
+        if bp & _FILE_BB[f] & ~lsb:
+            mg -= DOUBLED_MG
+            eg -= DOUBLED_EG
+
+    _pawn_tt[idx] = (wp, bp, pst, mg, eg, w_pass, b_pass)
+    return pst, mg, eg, w_pass, b_pass
+
+
+def _king_safety(king_sq, own_pawns, enemy_pawns, shield_tab):
+    """Middlegame-only danger score for one king: missing shield pawns and
+    open or half-open files beside it."""
+    s = (chess.popcount(own_pawns & shield_tab[king_sq]) - 3) * -KING_SHIELD_MISSING
+    f = king_sq & 7
+    lo = f - 1 if f > 0 else 0
+    hi = f + 1 if f < 7 else 7
+    for ff in range(lo, hi + 1):
+        fbb = _FILE_BB[ff]
+        if not (own_pawns & fbb):
+            s += KING_FILE_HALF_OPEN if (enemy_pawns & fbb) else KING_FILE_OPEN
+    return s
 
 
 def evaluate(board):
@@ -263,44 +431,11 @@ def evaluate(board):
     eg = 0             # positional terms, endgame weighting
     phase = 0
 
-    # ---- pawns: PST, passed, doubled, isolated ------------------------
-    wt = _W_TAB[chess.PAWN]
-    w = wp
-    while w:
-        lsb = w & -w
-        sq = lsb.bit_length() - 1
-        w ^= lsb
-        score += wt[sq]
-        f = sq & 7
-        if not (bp & _FRONT_SPAN_W[sq]):
-            r = sq >> 3
-            mg += PASSED_MG[r]
-            eg += PASSED_EG[r]
-        if not (wp & _ADJ_FILE_BB[f]):
-            mg += ISOLATED_MG
-            eg += ISOLATED_EG
-        if wp & _FILE_BB[f] & ~lsb:
-            mg += DOUBLED_MG
-            eg += DOUBLED_EG
-
-    bt = _B_TAB[chess.PAWN]
-    b = bp
-    while b:
-        lsb = b & -b
-        sq = lsb.bit_length() - 1
-        b ^= lsb
-        score -= bt[sq]
-        f = sq & 7
-        if not (wp & _FRONT_SPAN_B[sq]):
-            r = 7 - (sq >> 3)
-            mg -= PASSED_MG[r]
-            eg -= PASSED_EG[r]
-        if not (bp & _ADJ_FILE_BB[f]):
-            mg -= ISOLATED_MG
-            eg -= ISOLATED_EG
-        if bp & _FILE_BB[f] & ~lsb:
-            mg -= DOUBLED_MG
-            eg -= DOUBLED_EG
+    # ---- pawns: cached structure evaluation ---------------------------
+    ppst, pmg, peg, w_pass, b_pass = _pawn_structure(wp, bp)
+    score += ppst
+    mg += pmg
+    eg += peg
 
     # ---- knights and bishops: PST, mobility, bishop pair ---------------
     attacks_mask = board.attacks_mask
@@ -321,6 +456,11 @@ def evaluate(board):
             m = chess.popcount(attacks_mask(sq) & ~occ_w) * coeff
             mg += m
             eg += m
+            # A knight a pawn defends and no enemy pawn can ever evict.
+            if (pt == chess.KNIGHT and (sq >> 3) >= 3
+                    and (wp & _PAWN_GUARD_W[sq]) and not (bp & _ATTACK_SPAN_W[sq])):
+                mg += OUTPOST_N_MG
+                eg += OUTPOST_N_EG
         b = bb & occ_b
         while b:
             lsb = b & -b
@@ -330,6 +470,10 @@ def evaluate(board):
             m = chess.popcount(attacks_mask(sq) & ~occ_b) * coeff
             mg -= m
             eg -= m
+            if (pt == chess.KNIGHT and (sq >> 3) <= 4
+                    and (bp & _PAWN_GUARD_B[sq]) and not (wp & _ATTACK_SPAN_B[sq])):
+                mg -= OUTPOST_N_MG
+                eg -= OUTPOST_N_EG
         phase += _PHASE_WEIGHT[pt] * chess.popcount(bb)
 
     if chess.popcount(board.bishops & occ_w) > 1:
@@ -350,6 +494,9 @@ def evaluate(board):
             sq = lsb.bit_length() - 1
             w ^= lsb
             score += wtab[sq]
+            if (sq >> 3) == 6 and (bp & chess.BB_RANK_7 or board.kings & occ_b & chess.BB_RANK_8):
+                mg += ROOK_7TH_MG
+                eg += ROOK_7TH_EG
             fbb = _FILE_BB[sq & 7]
             if not (wp & fbb):
                 if bp & fbb:
@@ -364,6 +511,9 @@ def evaluate(board):
             sq = lsb.bit_length() - 1
             b ^= lsb
             score -= btab[sq]
+            if (sq >> 3) == 1 and (wp & chess.BB_RANK_2 or board.kings & occ_w & chess.BB_RANK_1):
+                mg -= ROOK_7TH_MG
+                eg -= ROOK_7TH_EG
             fbb = _FILE_BB[sq & 7]
             if not (bp & fbb):
                 if wp & fbb:
@@ -399,11 +549,37 @@ def evaluate(board):
     score += (mg * phase + eg * egw) // _PHASE_MAX
 
     wk = board.king(chess.WHITE)
-    if wk is not None:
-        score += (_KING_MG_W[wk] * phase + _KING_EG_W[wk] * egw) // _PHASE_MAX
     bk = board.king(chess.BLACK)
+
+    # Passed pawns care about where the kings are, but only once the pieces
+    # that would punish a king walk are gone.
+    if egw and (w_pass or b_pass):
+        pk = 0
+        if bk is not None and wk is not None:
+            p = w_pass
+            while p:
+                lsb = p & -p
+                sq = lsb.bit_length() - 1
+                p ^= lsb
+                pk += (chess.square_distance(bk, sq)
+                       - chess.square_distance(wk, sq)) * PASSER_KING_DIST
+            p = b_pass
+            while p:
+                lsb = p & -p
+                sq = lsb.bit_length() - 1
+                p ^= lsb
+                pk -= (chess.square_distance(wk, sq)
+                       - chess.square_distance(bk, sq)) * PASSER_KING_DIST
+        score += pk * egw // _PHASE_MAX
+
+    if wk is not None:
+        ks = _KING_MG_W[wk] + _king_safety(wk, wp, bp, _KING_SHIELD_W)
+        score += (ks * phase + _KING_EG_W[wk] * egw) // _PHASE_MAX
     if bk is not None:
-        score -= (_KING_MG_B[bk] * phase + _KING_EG_B[bk] * egw) // _PHASE_MAX
+        ks = _KING_MG_B[bk] + _king_safety(bk, bp, wp, _KING_SHIELD_B)
+        score -= (ks * phase + _KING_EG_B[bk] * egw) // _PHASE_MAX
+
+    score += TEMPO if board.turn == chess.WHITE else -TEMPO
 
     return score if board.turn == chess.WHITE else -score
 
@@ -419,7 +595,7 @@ def evaluate(board):
 #   5. everything else
 # ===========================================================================
 
-def _order_moves(board, moves, ply, pv_move=None):
+def _order_moves(board, moves, ply, pv_move=None, see_split=False):
     """Return `moves` sorted best-first."""
     if len(moves) < 2:
         return list(moves)
@@ -445,8 +621,14 @@ def _order_moves(board, moves, ply, pv_move=None):
             s = 2_000_000
         elif bb_sq[to_sq] & theirs:
             # MVV-LVA: grab the fattest victim with the cheapest attacker.
-            s = (1_000_000 + PIECE_VALUES[piece_type_at(to_sq)] * 16
-                 - piece_type_at(m.from_square))
+            vic = piece_type_at(to_sq)
+            att = piece_type_at(m.from_square)
+            s = 1_000_000 + PIECE_VALUES[vic] * 16 - att
+            # A capture that loses material on the exchange belongs behind the
+            # quiet moves, not in front of them. Only worth simulating when the
+            # attacker is the dearer piece.
+            if see_split and PIECE_VALUES[att] > PIECE_VALUES[vic] and _see(board, m) < 0:
+                s -= 2_000_000
         elif to_sq == ep_square and piece_type_at(m.from_square) == chess.PAWN:
             # En passant: destination is empty but a pawn is taken.
             s = 1_000_000 + PIECE_VALUES[chess.PAWN] * 16 - chess.PAWN
@@ -659,6 +841,8 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
         if chess.popcount(board.occupied) <= 4 and board.is_insufficient_material():
             return 0
 
+    is_pv = beta - alpha > 1
+
     if ply >= MAX_PLY:
         return evaluate(board)
 
@@ -682,8 +866,10 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
     idx = hash(key) & TT_MASK
     entry = _tt[idx]
     tt_move = None
+    tt_eval = None
     if entry is not None and entry[0] == key:
         tt_move = entry[4]
+        tt_eval = entry[5]
         if entry[1] >= depth:
             ts = entry[3]
             # Mate scores are stored relative to the node they were found at,
@@ -700,6 +886,24 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
                     return ts
             elif ts <= alpha:
                 return ts
+
+    # ---- static evaluation, cached on the hash entry ---------------------
+    # Needed by reverse futility, frontier futility and the improving flag.
+    # Reusing the stored value avoids paying for evaluate() twice.
+    if in_check:
+        static = -INF
+        improving = False
+    else:
+        static = evaluate(board) if tt_eval is None else tt_eval
+        _eval_stack[ply] = static
+        # Is our position better than it was two plies ago? If so we can
+        # afford to prune harder, because the trend is in our favour.
+        improving = ply >= 2 and _eval_stack[ply - 2] != -INF and static > _eval_stack[ply - 2]
+
+    # ---- reverse futility pruning ---------------------------------------
+    if (not is_pv and not in_check and depth <= RFP_MAX_DEPTH
+            and beta < MATE_THRESHOLD and static - RFP_MARGIN * depth >= beta):
+        return static
 
     # ---- null move pruning ----------------------------------------------
     # Give the opponent a free move. If the position is still good enough to
@@ -720,6 +924,12 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
             # Never return a mate score that only the null search believes in.
             return beta if ns > MATE_THRESHOLD else ns
 
+    # ---- internal iterative reduction -----------------------------------
+    # No hash move means this node has never been searched properly, so the
+    # move ordering here is guesswork. Spend one ply less on it.
+    if tt_move is None and depth >= IIR_MIN_DEPTH:
+        depth -= 1
+
     moves = list(board.legal_moves)
     if not moves:
         # Mate scores are offset by ply so the engine prefers the fastest mate
@@ -734,16 +944,35 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
     bb_sq = chess.BB_SQUARES
     k1, k2 = _killers[ply] if ply < len(_killers) else (None, None)
 
-    for m in _order_moves(board, moves, ply, tt_move):
+    for m in _order_moves(board, moves, ply, tt_move, True):
         # Late move reductions: once the well-ordered moves have been tried,
         # the rest are unlikely to be best, so search them shallower and only
         # pay full depth if one surprises us. Captures, promotions, killers and
         # replies to check keep full depth.
+        quiet = not (bb_sq[m.to_square] & theirs) and not m.promotion
+
+        if quiet and searched and not in_check and not is_pv:
+            # Late move pruning: past a certain move count at low depth the
+            # remaining quiet moves are very unlikely to be best.
+            if depth <= LMP_MAX_DEPTH and searched >= LMP_COUNT[depth] + (2 if improving else 0):
+                continue
+            # Frontier futility: a quiet move cannot make up this much ground
+            # with only a ply or two left to prove it.
+            if depth <= 2 and static + FUTILITY_MARGIN[depth] <= alpha:
+                continue
+
         red = 0
-        if (searched >= LMR_MIN_MOVE and depth >= LMR_MIN_DEPTH and not in_check
-                and not (bb_sq[m.to_square] & theirs) and not m.promotion
-                and m != k1 and m != k2):
-            red = 2 if (searched >= 6 and depth >= 5) else 1
+        if (quiet and searched >= LMR_MIN_MOVE and depth >= LMR_MIN_DEPTH
+                and not in_check and m != k1 and m != k2):
+            red = _LMR[depth if depth < 64 else 63][searched if searched < 64 else 63]
+            if is_pv:
+                red -= 1
+            if improving:
+                red -= 1
+            if red < 0:
+                red = 0
+            elif red > depth - 2:
+                red = depth - 2
 
         board.push(m)
         try:
@@ -807,7 +1036,8 @@ def _negamax(board, depth, alpha, beta, ply, extensions=0, after_null=False):
         ss += ply
     elif ss < -MATE_THRESHOLD:
         ss -= ply
-    _tt[idx] = (key, depth, flag, ss, best_move)
+    _tt[idx] = (key, depth, flag, ss, best_move,
+                None if static == -INF else static)
 
     return best
 
@@ -885,7 +1115,7 @@ def _choose_move(board, time_left_ms):
     # The 1/30 fraction decays geometrically, so we can never run the clock
     # to zero; the +500 matches the increment.
     budget_ms = time_left_ms / 30.0 + 500.0
-    hard_ms = min(budget_ms * 2.0, time_left_ms * 0.2, time_left_ms - 200.0)
+    hard_ms = min(budget_ms * 3.0, time_left_ms * 0.25, time_left_ms - 200.0)
     if hard_ms < 10.0:
         hard_ms = 10.0                 # emergency: still return something legal
 
@@ -907,6 +1137,13 @@ def _choose_move(board, time_left_ms):
 
     # Iterative deepening. Each iteration is cheap relative to the next, and
     # the move it returns is used to order the root for the following depth.
+    # How much of the budget to spend depends on how settled the answer looks:
+    # a root move that keeps changing, or a score that just fell, is worth more
+    # thinking time; a move that has survived several iterations is not.
+    prev_best = None
+    prev_score = None
+    stable = 0
+
     for depth in range(1, MAX_PLY):
         try:
             score = _search_root(board, depth, root_moves)
@@ -920,9 +1157,25 @@ def _choose_move(board, time_left_ms):
         if abs(score) >= MATE_THRESHOLD:
             break
 
+        if _root_best == prev_best:
+            stable += 1
+        else:
+            stable = 0
+        prev_best = _root_best
+
+        if stable == 0:
+            factor = 0.75          # the answer just moved, keep looking
+        elif stable >= 3:
+            factor = 0.35          # settled, bank the clock for later
+        else:
+            factor = 0.50
+        if prev_score is not None and score < prev_score - 40:
+            factor = 0.85          # something went wrong, find out what
+        prev_score = score
+
         # Do not start a depth we almost certainly cannot finish. The next
         # iteration typically costs two to four times the current one.
-        if elapsed_ms > budget_ms * 0.45:
+        if elapsed_ms > budget_ms * factor:
             break
 
     if DEBUG_LOG:
